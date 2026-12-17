@@ -1,0 +1,315 @@
+name: Build & publish kiri-repo
+
+on:
+  schedule:
+    - cron: '11 */4 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Paksa build ulang meskipun versi sudah sama'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: kiri-repo
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: libracoder/kiri
+  REPO_NAME: kiri-repo
+  RELEASE_TAG: repo
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout branch main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Cek versi rilis stable upstream
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE_BUILD: ${{ inputs.force || false }}
+        run: |
+          set -euo pipefail
+
+          # Ambil rilis stable terbaru yang punya asset kiri_*_amd64.deb dan kiri-ui_*_amd64.deb
+          gh api "repos/${UPSTREAM}/releases?per_page=20" | jq '
+            [ .[]
+              | select(.draft == false and .prerelease == false)
+              | select((.tag_name | test("(nightly|beta|alpha|rc)"; "i")) | not)
+              | select([.assets[].name | select(test("^kiri_.*_amd64[.]deb$"))] | length > 0)
+              | select([.assets[].name | select(test("^kiri-ui_.*_amd64[.]deb$"))] | length > 0)
+            ] | first // empty
+          ' > latest.json
+
+          if [[ ! -s latest.json || "$(cat latest.json)" == "null" ]]; then
+            echo "::error::Tidak ditemukan rilis stable dengan asset kiri_*_amd64.deb dan kiri-ui_*_amd64.deb di ${UPSTREAM}"
+            exit 1
+          fi
+
+          tag=$(jq -r '.tag_name' latest.json)
+          deb_main=$(jq -r '[.assets[].name | select(test("^kiri_.*_amd64[.]deb$"))] | first // empty' latest.json)
+          deb_ui=$(jq -r '[.assets[].name | select(test("^kiri-ui_.*_amd64[.]deb$"))] | first // empty' latest.json)
+
+          version=$(printf '%s' "$deb_main" | sed -E 's/^kiri_(.*)_amd64\.deb$/\1/')
+          url_main="https://github.com/${UPSTREAM}/releases/download/${tag}/${deb_main}"
+          url_ui="https://github.com/${UPSTREAM}/releases/download/${tag}/${deb_ui}"
+
+          get_sha() {
+            local asset_name="$1"
+            local asset_url="$2"
+            local digest
+            digest=$(jq -r --arg n "$asset_name" '.assets[] | select(.name == $n) | .digest // empty' latest.json)
+            if [[ -n "$digest" ]]; then
+              printf '%s\n' "${digest#sha256:}"
+            else
+              curl -fsSL --retry 3 -o "upstream-${asset_name}" "$asset_url"
+              sha256sum "upstream-${asset_name}" | awk '{print $1}'
+              rm -f "upstream-${asset_name}"
+            fi
+          }
+
+          sha_main=$(get_sha "$deb_main" "$url_main")
+          sha_ui=$(get_sha "$deb_ui" "$url_ui")
+
+          current_ver=$(sed -n 's/^pkgver=//p' PKGBUILD | head -n1)
+          current_rel=$(sed -n 's/^pkgrel=//p' PKGBUILD | head -n1)
+          current_sha_main=$(sed -n '/^sha256sums=(/,/^)/p' PKGBUILD | grep -oE '[0-9a-f]{64}' | sed -n '1p' || true)
+          current_sha_ui=$(sed -n '/^sha256sums=(/,/^)/p' PKGBUILD | grep -oE '[0-9a-f]{64}' | sed -n '2p' || true)
+
+          if [[ "$version" != "$current_ver" ]]; then
+            target_ver="$version"
+            target_rel=1
+          elif [[ "$sha_main" != "$current_sha_main" || "$sha_ui" != "$current_sha_ui" ]]; then
+            target_ver="$version"
+            target_rel=$((current_rel + 1))
+          else
+            target_ver="$current_ver"
+            target_rel="$current_rel"
+          fi
+
+          # Self-healing: pastikan kedua paket (kiri-bin & kiri-ui-bin) terbit di release "repo" dan DB
+          published=false
+          if assets_json=$(gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --json assets 2>/dev/null); then
+            if jq -r '.assets[].name' <<< "$assets_json" | grep -qE "^kiri-bin-${target_ver}-${target_rel}-.*\.pkg\.tar\.zst$" \
+              && jq -r '.assets[].name' <<< "$assets_json" | grep -qE "^kiri-ui-bin-${target_ver}-${target_rel}-.*\.pkg\.tar\.zst$"; then
+              db_url=$(jq -r --arg n "${REPO_NAME}.db.tar.gz" '.assets[] | select(.name == $n) | .url // empty' <<< "$assets_json")
+              if [[ -n "$db_url" ]]; then
+                db_list=$(curl -fsSL --retry 3 "$db_url" | tar -tzf -)
+                if grep -qE "^kiri-bin-${target_ver}-${target_rel}/desc$" <<< "$db_list" \
+                  && grep -qE "^kiri-ui-bin-${target_ver}-${target_rel}/desc$" <<< "$db_list"; then
+                  published=true
+                fi
+              fi
+            fi
+          fi
+
+          {
+            echo "tag=${tag}"
+            echo "version=${target_ver}"
+            echo "pkgrel=${target_rel}"
+            echo "url_main=${url_main}"
+            echo "url_ui=${url_ui}"
+            echo "sha_main=${sha_main}"
+            echo "sha_ui=${sha_ui}"
+            echo "current=${current_ver}-${current_rel}"
+          } >> "$GITHUB_OUTPUT"
+
+          if [[ "$FORCE_BUILD" != "true" && "$version" == "$current_ver" && "$sha_main" == "$current_sha_main" && "$sha_ui" == "$current_sha_ui" && "$published" == "true" ]]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Sudah up to date (${target_ver}-${target_rel}) dan semua paket sudah terbit. Skip."
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "Perlu build: PKGBUILD=${current_ver}-${current_rel}, target=${target_ver}-${target_rel}, published=${published}, force=${FORCE_BUILD}"
+          fi
+
+      - name: Update PKGBUILD (pkgver, pkgrel, source, sha256sums)
+        if: steps.check.outputs.changed == 'true'
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+          PKGREL: ${{ steps.check.outputs.pkgrel }}
+          URL_MAIN: ${{ steps.check.outputs.url_main }}
+          URL_UI: ${{ steps.check.outputs.url_ui }}
+          SHA_MAIN: ${{ steps.check.outputs.sha_main }}
+          SHA_UI: ${{ steps.check.outputs.sha_ui }}
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          pkgbuild = Path("PKGBUILD")
+          text = pkgbuild.read_text(encoding="utf-8")
+
+          version = os.environ["VERSION"]
+          pkgrel = os.environ["PKGREL"]
+          url_main = os.environ["URL_MAIN"]
+          url_ui = os.environ["URL_UI"]
+          sha_main = os.environ["SHA_MAIN"]
+          sha_ui = os.environ["SHA_UI"]
+
+          text, n_ver = re.subn(r"^pkgver=.*$", f"pkgver={version}", text, count=1, flags=re.M)
+          text, n_rel = re.subn(r"^pkgrel=.*$", f"pkgrel={pkgrel}", text, count=1, flags=re.M)
+
+          deb_main_var = "$" + "{_deb_main}"
+          deb_ui_var = "$" + "{_deb_ui}"
+
+          new_source = (
+              "source=(\n"
+              f'  "{deb_main_var}::{url_main}"\n'
+              f'  "{deb_ui_var}::{url_ui}"\n'
+              ")"
+          )
+          new_sums = (
+              "sha256sums=(\n"
+              f"  '{sha_main}'\n"
+              f"  '{sha_ui}'\n"
+              ")"
+          )
+
+          text, n_src = re.subn(r"^source=\([\s\S]*?^\)", new_source, text, count=1, flags=re.M)
+          text, n_sha = re.subn(r"^sha256sums=\([\s\S]*?^\)", new_sums, text, count=1, flags=re.M)
+
+          if not (n_ver == n_rel == n_src == n_sha == 1):
+              raise SystemExit(
+                  f"Gagal memperbarui PKGBUILD: ver={n_ver} rel={n_rel} src={n_src} sha={n_sha}"
+              )
+
+          pkgbuild.write_text(text, encoding="utf-8")
+          PY
+
+          grep -E '^(pkgver|pkgrel)=' PKGBUILD
+          sed -n '/^source=(/,/^)/p' PKGBUILD
+          sed -n '/^sha256sums=(/,/^)/p' PKGBUILD
+
+      - name: Build di container archlinux:base-devel (user non-root) + repo-add
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+
+          mkdir -p dist
+
+          # Script yang jalan sebagai root di container: siapkan user non-root.
+          cat > .build.sh <<'ROOT_SCRIPT'
+          set -euo pipefail
+          pacman -Syu --noconfirm --needed ca-certificates fakeroot
+          getent group "$HOST_GID" >/dev/null || groupadd -g "$HOST_GID" builder
+          id builder >/dev/null 2>&1 || useradd -m -u "$HOST_UID" -g "$HOST_GID" builder
+          chown -R "$HOST_UID:$HOST_GID" /work
+          su builder -s /bin/bash -c 'export HOME=/home/builder; bash /work/.build-user.sh'
+          ROOT_SCRIPT
+
+          # Script makepkg + repo-add. UID builder disamakan dengan user runner
+          # supaya hasil build bisa dibaca/di-upload dari host.
+          cat > .build-user.sh <<'USER_SCRIPT'
+          set -euo pipefail
+          cd /work
+
+          # --nodeps: dependency runtime tidak perlu terpasang saat build,
+          # karena paket ini hanya membongkar biner .deb yang sudah jadi.
+          makepkg --noconfirm --clean --nodeps
+
+          # Bebaskan ruang disk runner sebelum menyalin hasil build
+          rm -f ./kiri_*.deb ./kiri-ui_*.deb
+
+          mkdir -p repo
+          mv ./*.pkg.tar.zst repo/
+          cd repo
+
+          # Membuat <repo>.db.tar.gz dan <repo>.files.tar.gz sekaligus
+          repo-add "$REPO_NAME.db.tar.gz" ./*.pkg.tar.zst
+
+          # GitHub Releases tidak menyimpan symlink. Timpa symlink .db dan
+          # .files dengan salinan isi file .tar.gz masing-masing.
+          for link in "$REPO_NAME.db" "$REPO_NAME.files"; do
+            if [ -L "$link" ]; then
+              cp -L "$link" "$link.tmp"
+              mv -f "$link.tmp" "$link"
+            fi
+          done
+
+          cp -L ./*.pkg.tar.zst ../dist/
+          cp -L "$REPO_NAME.db" "$REPO_NAME.db.tar.gz" \
+                "$REPO_NAME.files" "$REPO_NAME.files.tar.gz" ../dist/
+          USER_SCRIPT
+
+          chmod +x .build.sh .build-user.sh
+
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -w /work \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            -e REPO_NAME="$REPO_NAME" \
+            archlinux:base-devel \
+            bash /work/.build.sh
+
+          sudo chown -R "$(id -u):$(id -g)" dist repo 2>/dev/null || true
+          ls -lh dist
+
+      - name: Commit PKGBUILD ke branch main
+        if: steps.check.outputs.changed == 'true'
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+          PKGREL: ${{ steps.check.outputs.pkgrel }}
+        run: |
+          set -euo pipefail
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add PKGBUILD
+
+          if git diff --cached --quiet; then
+            echo 'PKGBUILD tidak berubah, tidak ada commit.'
+          else
+            git commit -m "chore: bump kiri-bin & kiri-ui-bin to ${VERSION}-${PKGREL}"
+            git push origin HEAD:main
+          fi
+
+      - name: Upload ke release "repo" (tag tetap)
+        if: steps.check.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if ! gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" \
+              -R "$GITHUB_REPOSITORY" \
+              --title "$RELEASE_TAG" \
+              --target main \
+              --notes "Database dan paket pacman untuk ${REPO_NAME}. Tag ini sengaja tetap agar URL di pacman.conf tidak berubah."
+          fi
+
+          # Nama paket mengandung versi, jadi asset lama tidak akan tertimpa
+          # oleh --clobber. Hapus dulu paket versi lama dari release ini.
+          old_assets=$(gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' \
+            | grep -E '\.pkg\.tar\.zst$' || true)
+          if [[ -n "$old_assets" ]]; then
+            while IFS= read -r asset; do
+              echo "Menghapus asset lama: ${asset}"
+              gh release delete-asset "$RELEASE_TAG" "$asset" -R "$GITHUB_REPOSITORY" -y
+            done <<< "$old_assets"
+          fi
+
+          # Nama database (.db, .files, .tar.gz) sama setiap build -> ditimpa.
+          gh release upload "$RELEASE_TAG" \
+            -R "$GITHUB_REPOSITORY" \
+            dist/*.pkg.tar.zst \
+            "dist/${REPO_NAME}.db" \
+            "dist/${REPO_NAME}.db.tar.gz" \
+            "dist/${REPO_NAME}.files" \
+            "dist/${REPO_NAME}.files.tar.gz" \
+            --clobber
+
+          echo "Selesai. https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}"

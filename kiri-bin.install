@@ -1,0 +1,77 @@
+_link_docker_cli() {
+  if [ -x /usr/libexec/kiri/docker ]; then
+    if [ ! -e /usr/bin/docker ] && [ ! -L /usr/bin/docker ]; then
+      ln -s /usr/libexec/kiri/docker /usr/bin/docker
+    fi
+    mkdir -p /usr/lib/docker/cli-plugins
+    for p in docker-compose docker-buildx; do
+      if [ -x "/usr/libexec/kiri/cli-plugins/$p" ]; then
+        slot_taken=0
+        for d in /usr/local/lib/docker/cli-plugins /usr/local/libexec/docker/cli-plugins /usr/libexec/docker/cli-plugins; do
+          [ -e "$d/$p" ] && slot_taken=1
+        done
+        if [ "$slot_taken" -eq 0 ] && [ ! -e "/usr/lib/docker/cli-plugins/$p" ] && [ ! -L "/usr/lib/docker/cli-plugins/$p" ]; then
+          ln -s "/usr/libexec/kiri/cli-plugins/$p" "/usr/lib/docker/cli-plugins/$p"
+        fi
+      fi
+    done
+  fi
+}
+
+_unlink_docker_cli() {
+  if [ -L /usr/bin/docker ] && [ "$(readlink /usr/bin/docker)" = "/usr/libexec/kiri/docker" ]; then
+    rm -f /usr/bin/docker
+  fi
+  for p in docker-compose docker-buildx; do
+    if [ -L "/usr/lib/docker/cli-plugins/$p" ] && [ "$(readlink "/usr/lib/docker/cli-plugins/$p")" = "/usr/libexec/kiri/cli-plugins/$p" ]; then
+      rm -f "/usr/lib/docker/cli-plugins/$p"
+    fi
+  done
+}
+
+post_install() {
+  getent group kiri >/dev/null || groupadd --system kiri
+  _link_docker_cli
+  if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    if systemctl is-active -q NetworkManager.service; then
+      nmcli general reload conf >/dev/null 2>&1 || true
+    fi
+  fi
+  echo "==> Kiri terpasang. Untuk mengaktifkan engine & akses user:"
+  echo "    sudo kiri host-access \$USER"
+  echo "    (atau buka aplikasi desktop Kiri jika kiri-ui-bin terpasang)"
+}
+
+post_upgrade() {
+  getent group kiri >/dev/null || groupadd --system kiri
+  _link_docker_cli
+  if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    if systemctl is-active -q NetworkManager.service; then
+      nmcli general reload conf >/dev/null 2>&1 || true
+    fi
+    if systemctl is-active -q kiri.service; then
+      systemctl try-restart kiri.service || true
+    fi
+  fi
+}
+
+pre_remove() {
+  if [ -x /usr/bin/kiri ]; then
+    /usr/bin/kiri keeper stop >/dev/null 2>&1 || true
+  fi
+  if [ -d /run/systemd/system ]; then
+    systemctl disable --now kiri.service >/dev/null 2>&1 || true
+  fi
+  _unlink_docker_cli
+}
+
+post_remove() {
+  if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    if systemctl is-active -q NetworkManager.service; then
+      nmcli general reload conf >/dev/null 2>&1 || true
+    fi
+  fi
+}

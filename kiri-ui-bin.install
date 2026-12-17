@@ -1,0 +1,6 @@
+pre_remove() {
+  for sig in TERM KILL; do
+    pkill -"$sig" -f '^/usr/lib/kiri/kiri-window( |$)' 2>/dev/null || true
+    [ "$sig" = KILL ] || sleep 1
+  done
+}
