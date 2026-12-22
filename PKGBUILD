@@ -3,7 +3,7 @@
 
 pkgbase=kiri-bin
 pkgname=('kiri-bin' 'kiri-ui-bin')
-pkgver=0.3.3
+pkgver=0.3.4
 pkgrel=1
 arch=('x86_64')
 url='https://runkiri.com'
@@ -13,12 +13,12 @@ _deb_main="kiri_${pkgver}_amd64.deb"
 _deb_ui="kiri-ui_${pkgver}_amd64.deb"
 noextract=("${_deb_main}" "${_deb_ui}")
 source=(
-  "${_deb_main}::https://github.com/libracoder/kiri/releases/download/v0.3.3/kiri_0.3.3_amd64.deb"
-  "${_deb_ui}::https://github.com/libracoder/kiri/releases/download/v0.3.3/kiri-ui_0.3.3_amd64.deb"
+  "${_deb_main}::https://github.com/libracoder/kiri/releases/download/v0.3.4/kiri_0.3.4_amd64.deb"
+  "${_deb_ui}::https://github.com/libracoder/kiri/releases/download/v0.3.4/kiri-ui_0.3.4_amd64.deb"
 )
 sha256sums=(
-  '23bdd6d4e34f242d5cd859cefcb69045cc95ef37a195ede23a06ab7b575b50ba'
-  'c2531725660c2fb359a8b864c2a3ac8148ee1b385046083c849e7ec455887062'
+  'e24797d0a8b37a54eced6e838103cee1b60815418ffd52a71b850d192198e444'
+  '9a1d10959a3eb62a43888c37149ec993baaabb49ea3c541c45907956a1cccb2a'
 )
 
 prepare() {
